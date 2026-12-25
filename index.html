@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://horizon.stellar.org https://horizon-testnet.stellar.org; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stellar Tools</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f6fa;--card:#fff;--fg:#16181d;--line:#ccd;--ac:#3b5bdb}
+@media(prefers-color-scheme:dark){:root{--bg:#111318;--card:#1b1e26;--fg:#eceef4;--line:#3a3f4d;--ac:#5c7cfa}}
+*{box-sizing:border-box}body{margin:0;padding:12px;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,"Noto Sans Bengali",sans-serif}
+main{max-width:640px;margin:auto}button,select,input,textarea{font:inherit;min-height:44px;width:100%;border:1px solid var(--line);border-radius:8px;padding:8px;background:var(--card);color:var(--fg)}
+textarea{min-height:120px}button{background:var(--ac);color:#fff;margin-top:10px}button:disabled{opacity:.5}
+.row{display:flex;gap:8px}.tab{background:var(--card);color:var(--fg)}.tab.on{background:var(--ac);color:#fff}
+label{display:block;margin-top:12px}.chk{display:flex;gap:8px;align-items:center;min-height:44px}.chk input{width:24px}
+.log div{background:var(--card);border-left:4px solid var(--line);padding:8px;margin-top:6px;overflow-wrap:anywhere}
+.log .ok{border-color:#2f9e44}.log .bad{border-color:#e03131}a{color:var(--ac);display:inline-block;min-height:44px;padding-top:10px}
+#feeBox{background:#ffe066;color:#222;padding:10px;border-radius:8px;margin-top:14px;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h2>Stellar Tools</h2>
+<select id="net"><option value="main">Mainnet (আসল টাকা)</option><option value="test">Testnet (পরীক্ষা)</option></select>
+<button id="self">নিজে-পরীক্ষা (ঠিকানা যাচাই)</button>
+<div class="row"><button class="tab on" id="t1">মাল্টি সেন্ডার</button><button class="tab" id="t2">ক্লিনআপ</button></div>
+
+<section id="p1">
+<label>উৎস ওয়ালেটের সিড ফ্রেজ<input id="src" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+<label>প্রাপক ঠিকানা (প্রতি লাইনে একটি)<textarea id="dests" autocapitalize="characters" spellcheck="false"></textarea></label>
+<label>প্রতি ওয়ালেটে XLM<input id="amt" inputmode="decimal"></label>
+<button id="send" class="run">পাঠান</button>
+<div id="log1" class="log"></div>
+</section>
+
+<section id="p2" hidden>
+<label>গন্তব্য ঠিকানা (এখানে সব জমা হবে)<input id="to" autocomplete="off" spellcheck="false"></label>
+<label>সিড ফ্রেজ (প্রতি লাইনে একটি)<textarea id="seeds" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea></label>
+<label class="chk"><input type="checkbox" id="burn">টোকেন আগে issuer-কে ফেরত দাও (টোকেনের মূল্য হারাবে)</label>
+<button id="clean" class="run">সম্পন্ন করুন</button>
+<div id="log2" class="log"></div>
+<div id="feeBox" hidden><b>⚠️ ফি-এর জন্য যথেষ্ট XLM নেই</b><div id="feeList"></div><button id="copyAll">সব কপি করুন</button></div>
+</section>
+</main>
+<script>
+/*CORE*/
+const enc=new TextEncoder(), S=crypto.subtle;
+const cat=(...a)=>{const o=new Uint8Array(a.reduce((n,x)=>n+x.length,0));let i=0;for(const x of a){o.set(x,i);i+=x.length}return o};
+const u32=n=>{const b=new Uint8Array(4);new DataView(b.buffer).setUint32(0,Number(n));return b};
+const i64=n=>{const b=new Uint8Array(8);new DataView(b.buffer).setBigInt64(0,BigInt(n));return b};
+const pad=b=>cat(b,new Uint8Array((4-b.length%4)%4));
+const sha256=async b=>new Uint8Array(await S.digest('SHA-256',b));
+
+// StrKey: base32 + CRC16-XModem (little-endian ক্রমে: নিচের বাইট আগে)
+const B32='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function crc16(d){let c=0;for(const x of d){c^=x<<8;for(let i=0;i<8;i++)c=(c&0x8000?(c<<1)^0x1021:c<<1)&0xffff}return[c&255,c>>8]}
+function strEncode(ver,data){const p=cat([ver],data),all=cat(p,crc16(p));let bits=0,v=0,o='';for(const x of all){v=(v<<8|x)&0xfff;bits+=8;while(bits>=5){bits-=5;o+=B32[v>>bits&31]}}if(bits)o+=B32[v<<(5-bits)&31];return o}
+function strDecode(s){let bits=0,v=0;const out=[];for(const ch of s){const i=B32.indexOf(ch);if(i<0)throw Error('ঠিকানা ভুল');v=(v<<5|i)&0xfff;bits+=5;if(bits>=8){bits-=8;out.push(v>>bits&255)}}
+ const p=Uint8Array.from(out.slice(0,-2));if(strEncode(p[0],p.slice(1))!==s)throw Error('ঠিকানার checksum ভুল');return{ver:p[0],data:p.slice(1)}}
+function pubRaw(g){const k=strDecode(g);if(k.ver!==48||k.data.length!==32)throw Error('G ঠিকানা নয়');return k.data}
+
+// BIP39 → SLIP-0010 m/44'/148'/0' → Ed25519 (ব্রাউজারের নিজস্ব WebCrypto)
+async function hmac(key,msg){const k=await S.importKey('raw',key,{name:'HMAC',hash:'SHA-512'},false,['sign']);return new Uint8Array(await S.sign('HMAC',k,msg))}
+async function derive(phrase){
+ const m=phrase.normalize('NFKD').trim().toLowerCase().split(/\s+/);
+ if(![12,15,18,21,24].includes(m.length))throw Error('সিডে শব্দ সংখ্যা ভুল: '+m.length);
+ const base=await S.importKey('raw',enc.encode(m.join(' ')),'PBKDF2',false,['deriveBits']);
+ const seed=new Uint8Array(await S.deriveBits({name:'PBKDF2',hash:'SHA-512',salt:enc.encode('mnemonic'),iterations:2048},base,512));
+ let I=await hmac(enc.encode('ed25519 seed'),seed);
+ for(const n of[44,148,0])I=await hmac(I.slice(32),cat([0],I.slice(0,32),u32(n+0x80000000)));
+ const der=cat(Uint8Array.from([48,46,2,1,0,48,5,6,3,43,101,112,4,34,4,32]),I.slice(0,32));
+ const key=await S.importKey('pkcs8',der,{name:'Ed25519'},true,['sign']);
+ const x=(await S.exportKey('jwk',key)).x.replace(/-/g,'+').replace(/_/g,'/');
+ const pub=Uint8Array.from(atob(x),c=>c.charCodeAt(0));
+ return{key,pub,g:strEncode(48,pub)};
+}
+/*END*/
+
+// XDR অপারেশন
+const acc=g=>cat(u32(0),pubRaw(g));
+function asset(a){if(a.asset_type==='native')return u32(0);const n=a.asset_type==='credit_alphanum4'?4:12,c=new Uint8Array(n);c.set(enc.encode(a.asset_code));return cat(u32(n===4?1:2),c,acc(a.asset_issuer))}
+const op=(type,...body)=>cat(u32(0),u32(type),...body);
+const createOp=(d,a)=>op(0,acc(d),i64(a)), payOp=(d,as,a)=>op(1,acc(d),asset(as),i64(a));
+const offerOp=o=>op(3,asset(o.selling),asset(o.buying),i64(0),u32(o.price_r.n),u32(o.price_r.d),i64(o.id));
+const signerOp=k=>{const d=strDecode(k),t={48:0,152:1,184:2,120:3}[d.ver];return op(5,...Array(8).fill(u32(0)),u32(1),u32(t),d.data,u32(0))};
+const trustOp=a=>op(6,asset(a),i64(0)), mergeOp=d=>op(8,acc(d));
+const dataOp=n=>{const b=enc.encode(n);return op(10,u32(b.length),pad(b),u32(0))};
+const swapOp=(a,amt,me,min,path)=>op(13,asset(a),i64(amt),acc(me),u32(0),i64(min),u32(path.length),...path.map(asset));
+
+const $=id=>document.getElementById(id);
+const NETS={main:['https://horizon.stellar.org','Public Global Stellar Network ; September 2015','public'],test:['https://horizon-testnet.stellar.org','Test SDF Network ; September 2015','testnet']};
+const cfg=()=>NETS[$('net').value];
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const toS=s=>{const m=/^(\d+)(?:\.(\d{1,7}))?$/.exec(s);if(!m)throw Error('পরিমাণ ভুল: '+s);return BigInt(m[1])*10000000n+BigInt((m[2]||'').padEnd(7,'0'))};
+const xlm=n=>n<0n?'0':`${n/10000000n}.${String(n%10000000n).padStart(7,'0')}`;
+const avail=a=>{const n=a.balances.find(b=>b.asset_type==='native');return toS(n.balance)-BigInt(2+a.subentry_count+(a.num_sponsoring||0)-(a.num_sponsored||0))*5000000n-toS(n.selling_liabilities||'0')};
+function log(box,text,cls=''){const d=document.createElement('div');d.textContent=text;d.className=cls;$(box).append(d);return d}
+function txLink(box,label,hash){const d=log(box,label+' ✅ '+hash+' ','ok'),a=document.createElement('a');a.href=`https://stellar.expert/explorer/${cfg()[2]}/tx/${hash}`;a.target='_blank';a.rel='noopener';a.textContent='stellar.expert-এ দেখুন';d.append(a)}
+
+// Horizon: ব্যর্থ হলে আসল error JSON দেখায়
+async function api(path,opt){
+ let res;try{res=await fetch(cfg()[0]+path,opt)}catch(e){const x=Error('নেটওয়ার্ক সমস্যা: '+e.message);x.status=0;throw x}
+ const raw=await res.text();
+ if(!res.ok){let msg='HTTP '+res.status+': ',codes={};try{const j=JSON.parse(raw);codes=j.extras?.result_codes||{};
+  msg+=(codes.transaction?`ট্রানজ্যাকশন কোড: ${codes.transaction}; অপারেশন কোড: ${(codes.operations||[]).map((c,i)=>'#'+(i+1)+' '+c).join(', ')||'-'} | `:'')+(j.title||'')+' | '+(j.detail||'')+' | '+JSON.stringify(j.extras||{})}catch(_){msg+=raw.slice(0,400)}
+  const x=Error(msg);x.status=res.status;x.code=codes.transaction;throw x}
+ return JSON.parse(raw);
+}
+async function get(path){for(let i=0;;i++){try{return await api(path)}catch(e){if(e.status===404)return null;if(i>2||![0,429,503,504].includes(e.status))throw e;await sleep(2000*(i+1))}}}
+
+// ট্রানজ্যাকশন তৈরি, সই ও জমা
+async function submit(kp,ops){
+ for(let round=0;round<3;round++){
+  const a=await get('/accounts/'+kp.g);if(!a)throw Error('অ্যাকাউন্ট নেই');
+  const tx=cat(u32(0),kp.pub,u32(100*ops.length),i64(BigInt(a.sequence)+1n),u32(0),u32(0),u32(ops.length),...ops,u32(0));
+  const hash=await sha256(cat(await sha256(enc.encode(cfg()[1])),u32(2),tx));
+  const sig=new Uint8Array(await S.sign({name:'Ed25519'},kp.key,hash));
+  const env=cat(u32(2),tx,u32(1),kp.pub.slice(28),u32(64),sig);
+  const hex=[...hash].map(b=>b.toString(16).padStart(2,'0')).join('');
+  const body='tx='+encodeURIComponent(btoa(String.fromCharCode(...env)));
+  // টাইমআউট হলে একই envelope আবার পাঠানো হয়, তাই দুইবার টাকা যায় না
+  for(let i=0;i<4;i++){
+   try{await api('/transactions',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});return hex}
+   catch(e){
+    const unsure=[0,429,503,504].includes(e.status);
+    if(!unsure&&e.code!=='tx_bad_seq')throw e;
+    const done=await get('/transactions/'+hex);if(done){if(done.successful)return hex;throw e}
+    if(!unsure)break;
+    if(i===3)throw Error('ফলাফল অনিশ্চিত। আবার চালানোর আগে এই hash যাচাই করুন: '+hex+' | '+e.message);
+    await sleep(5000);
+   }
+  }
+ }
+ throw Error('বারবার tx_bad_seq হচ্ছে। একটু পরে চেষ্টা করুন।');
+}
+
+// ট্যাব ১: মাল্টি সেন্ডার
+async function multiSend(){
+ const box='log1',kp=await derive($('src').value),amount=toS($('amt').value.trim());
+ if(amount<=0n)throw Error('পরিমাণ শূন্যের বেশি হতে হবে');
+ log(box,'উৎস: '+kp.g);
+ const lines=$('dests').value.split('\n').map(s=>s.trim()).filter(Boolean),plan=[],known={};
+ for(const d of lines){
+  try{
+   pubRaw(d);if(d===kp.g)throw Error('উৎস নিজেই');
+   if(!(d in known))known[d]=!!(await get('/accounts/'+d));
+   if(!known[d]&&amount<10000000n)throw Error('নতুন অ্যাকাউন্ট খুলতে অন্তত ১ XLM লাগে');
+   plan.push({d,create:!known[d]});known[d]=true;
+  }catch(e){if(e.status!==undefined)throw e;log(box,'বাদ: '+d+' — '+e.message,'bad')}
+ }
+ if(!plan.length)throw Error('পাঠানোর মতো ঠিকানা নেই');
+ const a=await get('/accounts/'+kp.g);if(!a)throw Error('উৎস অ্যাকাউন্ট এই নেটওয়ার্কে নেই');
+ const need=(amount+100n)*BigInt(plan.length),have=avail(a);
+ if(have<need)throw Error(`ব্যালেন্স কম। দরকার ${xlm(need)}, আছে ${xlm(have)} XLM`);
+ if(!confirm(`${$('net').value==='main'?'MAINNET':'TESTNET'}\nউৎস: ${kp.g}\n${plan.length} টি ঠিকানায় ${xlm(amount)} XLM করে পাঠাবেন?`))return;
+ for(let i=0;i<plan.length;i+=100){
+  const part=plan.slice(i,i+100),label=`ব্যাচ ${i/100+1} (${part.length} টি)`;
+  log(box,label+' পাঠানো হচ্ছে…\n'+part.map((p,n)=>`#${n+1} ${p.create?'create':'payment'} ${p.d}`).join(' | '));
+  txLink(box,label,await submit(kp,part.map(p=>p.create?createOp(p.d,amount):payOp(p.d,{asset_type:'native'},amount))));
+ }
+ log(box,'সব শেষ ✅','ok');
+}
+
+// ট্যাব ২: ক্লিনআপ
+const feeless=new Set();
+function addFeeless(g){if(feeless.has(g))return;feeless.add(g);$('feeBox').hidden=false;const d=document.createElement('div'),b=document.createElement('button');d.textContent=g;b.textContent='কপি';b.onclick=()=>copy(g,b);d.append(b);$('feeList').append(d)}
+async function copy(text,btn){try{await navigator.clipboard.writeText(text)}catch(_){const t=document.createElement('textarea');t.value=text;document.body.append(t);t.select();const ok=document.execCommand('copy');t.remove();if(!ok)return prompt('কপি করুন',text)}btn.textContent='কপি হয়েছে ✓'}
+
+async function cleanOne(kp,to){
+ const box='log2',me=kp.g,load=()=>get('/accounts/'+me);
+ let a=await load();if(!a)return log(box,'বাদ: অ্যাকাউন্ট নেই (সিডে টাইপো থাকলেও এমন হয়)');
+ if(me===to)return log(box,'বাদ: এটিই গন্তব্য');
+ const w=a.signers.find(s=>s.key===me)?.weight||0,t=a.thresholds;
+ if(!w||w<Math.max(t.low_threshold,t.med_threshold,t.high_threshold))return log(box,'বাদ: master key-এর ওজন যথেষ্ট নয়','bad');
+ if(avail(a)<200n)return addFeeless(me),log(box,'ফি নেই, নিচের হলুদ তালিকায় দেখুন','bad');
+ const run=async(label,ops)=>txLink(box,label,await submit(kp,ops));
+ const batches=async(label,ops)=>{for(let i=0;i<ops.length;i+=100)await run(label,ops.slice(i,i+100))};
+ for(let i=0;i<20;i++){const r=(await get(`/accounts/${me}/offers?limit=100`))._embedded.records;if(!r.length)break;await run('অফার বাতিল',r.map(offerOp))}
+ await batches('ডেটা মোছা',Object.keys(a.data).map(dataOp));
+ await batches('signer সরানো',a.signers.filter(s=>s.key!==me).map(s=>signerOp(s.key)));
+ a=await load();
+ for(const b of a.balances){
+  if(b.asset_type==='native')continue;
+  if(b.asset_type==='liquidity_pool_shares'){log(box,'আটকে আছে: liquidity pool শেয়ার, আগে ম্যানুয়ালি তুলে নিন','bad');continue}
+  const name=b.asset_code,amt=toS(b.balance);
+  if(!amt){try{await run(name+' trustline বন্ধ',[trustOp(b)])}catch(e){log(box,name+': '+e.message,'bad')}continue}
+  const ret=()=>run(name+' issuer-কে ফেরত',[payOp(b.asset_issuer,b,amt),trustOp(b)]);
+  const swap=async()=>{
+   const q=new URLSearchParams({source_asset_type:b.asset_type,source_asset_code:name,source_asset_issuer:b.asset_issuer,source_amount:b.balance,destination_assets:'native'});
+   const best=(await get('/paths/strict-send?'+q))._embedded.records.sort((x,y)=>Number(y.destination_amount)-Number(x.destination_amount))[0];
+   if(!best)throw Error('XLM-এ রূপান্তরের পথ নেই');
+   const min=toS(best.destination_amount)*95n/100n||1n; // ৫% slippage
+   await run(name+' → XLM',[swapOp(b,amt,me,min,best.path),trustOp(b)]);
+  };
+  let done=false;
+  for(const f of $('burn').checked?[ret,swap]:[swap,ret]){try{await f();done=true;break}catch(e){log(box,name+': '+e.message,'bad');if(e.message.includes('অনিশ্চিত'))throw e}}
+  if(!done)log(box,'আটকে আছে: '+name,'bad');
+ }
+ a=await load();
+ if(a.subentry_count)return log(box,'মার্জ হয়নি: এখনও '+a.subentry_count+' টি subentry আছে','bad');
+ if(a.num_sponsoring)return log(box,'মার্জ হয়নি: এই অ্যাকাউন্ট অন্যের reserve sponsor করছে','bad');
+ await run('মার্জ সম্পন্ন',[mergeOp(to)]);
+}
+async function cleanup(){
+ const to=$('to').value.trim();pubRaw(to);
+ if(!await get('/accounts/'+to))throw Error('গন্তব্য অ্যাকাউন্ট এই নেটওয়ার্কে নেই');
+ const seeds=$('seeds').value.split('\n').map(s=>s.trim()).filter(Boolean);
+ if(!seeds.length)throw Error('সিড দিন');
+ if(!confirm(`${$('net').value==='main'?'MAINNET':'TESTNET'}\n${seeds.length} টি ওয়ালেট মার্জ হয়ে যাবে:\n${to}\nএটি ফেরানো যায় না। চালাবেন?`))return;
+ feeless.clear();$('feeList').textContent='';$('feeBox').hidden=true;$('copyAll').textContent='সব কপি করুন';
+ for(let i=0;i<seeds.length;i++){
+  let kp;
+  try{kp=await derive(seeds[i]);log('log2',`ওয়ালেট ${i+1}: ${kp.g}`);await cleanOne(kp,to)}
+  catch(e){if(kp&&e.code==='tx_insufficient_balance')addFeeless(kp.g);log('log2',`ওয়ালেট ${i+1} ব্যর্থ: ${e.message}`,'bad')}
+ }
+ log('log2','সব শেষ','ok');
+}
+
+async function guard(fn,box){
+ const els=[...document.querySelectorAll('.run'),$('net'),$('self')];els.forEach(e=>e.disabled=true);$(box).textContent='';
+ try{await fn()}catch(e){log(box,'ত্রুটি: '+(e.message||e.name),'bad')}
+ els.forEach(e=>e.disabled=false);
+}
+$('send').onclick=()=>guard(multiSend,'log1');
+$('clean').onclick=()=>guard(cleanup,'log2');
+$('copyAll').onclick=()=>copy([...feeless].join('\n'),$('copyAll'));
+for(const n of[1,2])$('t'+n).onclick=()=>{for(const m of[1,2]){$('p'+m).hidden=m!==n;$('t'+m).classList.toggle('on',m===n)}};
+$('self').onclick=async()=>{try{const k=await derive('bench hurt jump file august wise shallow faculty impulse spring exact slush thunder author capable act festival slice deposit sauce coconut afford frown better');
+ alert((k.g==='GC3MMSXBWHL6CPOAVERSJITX7BH76YU252WGLUOM5CJX3E7UCYZBTPJQ'?'✅ সঠিক\n':'❌ ভুল\n')+k.g)}catch(e){alert('এই ব্রাউজারে চলবে না। নতুন Chrome/Firefox/Safari ব্যবহার করুন। '+e.message)}};
+if(!window.crypto?.subtle)alert('WebCrypto নেই');
+</script>
+</body>
+</html>
