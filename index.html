@@ -26,7 +26,8 @@ label{display:block;margin-top:12px}.chk{display:flex;gap:8px;align-items:center
 <div class="row"><button class="tab on" id="t1">মাল্টি সেন্ডার</button><button class="tab" id="t2">ক্লিনআপ</button></div>
 
 <section id="p1">
-<label>উৎস ওয়ালেটের সিড ফ্রেজ<input id="src" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+<label>কী দিয়ে খুলবেন<select id="srcType" class="run"><option value="seed">সিড ফ্রেজ</option><option value="key">Private key (S...)</option></select></label>
+<label><span id="srcLabel">উৎস ওয়ালেটের সিড ফ্রেজ</span><input id="src" placeholder="সিড ফ্রেজ বসান" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
 <label>প্রাপক ঠিকানা (প্রতি লাইনে একটি)<textarea id="dests" autocapitalize="characters" spellcheck="false"></textarea></label>
 <button id="load" class="run">ব্যালেন্স দেখুন</button>
 <label>কোন টোকেন পাঠাবেন<select id="token" class="run"><option value="native">XLM</option></select></label>
@@ -37,7 +38,8 @@ label{display:block;margin-top:12px}.chk{display:flex;gap:8px;align-items:center
 
 <section id="p2" hidden>
 <label>গন্তব্য ঠিকানা (এখানে সব জমা হবে)<input id="to" autocomplete="off" spellcheck="false"></label>
-<label>সিড ফ্রেজ (প্রতি লাইনে একটি)<textarea id="seeds" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea></label>
+<label>কী দিয়ে খুলবেন<select id="seedType" class="run"><option value="seed">সিড ফ্রেজ</option><option value="key">Private key (S...)</option></select></label>
+<label><span id="seedLabel">সিড ফ্রেজ (প্রতি লাইনে একটি)</span><textarea id="seeds" placeholder="সিড ফ্রেজ বসান" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea></label>
 <label class="chk"><input type="checkbox" id="burn">টোকেন আগে issuer-কে ফেরত দাও (টোকেনের মূল্য হারাবে)</label>
 <button id="clean" class="run">সম্পন্ন করুন</button>
 <div id="log2" class="log"></div>
@@ -64,13 +66,20 @@ function pubRaw(g){const k=strDecode(g);if(k.ver!==48||k.data.length!==32)throw 
 // BIP39 → SLIP-0010 m/44'/148'/0' → Ed25519 (ব্রাউজারের নিজস্ব WebCrypto)
 async function hmac(key,msg){const k=await S.importKey('raw',key,{name:'HMAC',hash:'SHA-512'},false,['sign']);return new Uint8Array(await S.sign('HMAC',k,msg))}
 async function derive(phrase){
+ // Private key (S...) দিলে সরাসরি সেটাই ব্যবহার হয়
+ const sk=phrase.trim().toUpperCase();
+ if(/^S[A-Z2-7]{55}$/.test(sk)){let k;try{k=strDecode(sk)}catch(_){throw Error('Private key ভুল (checksum মেলেনি)')}
+  if(k.ver!==144||k.data.length!==32)throw Error('Private key ভুল');return keypair(k.data)}
  const m=phrase.normalize('NFKD').trim().toLowerCase().split(/\s+/);
  if(![12,15,18,21,24].includes(m.length))throw Error('সিডে শব্দ সংখ্যা ভুল: '+m.length);
  const base=await S.importKey('raw',enc.encode(m.join(' ')),'PBKDF2',false,['deriveBits']);
  const seed=new Uint8Array(await S.deriveBits({name:'PBKDF2',hash:'SHA-512',salt:enc.encode('mnemonic'),iterations:2048},base,512));
  let I=await hmac(enc.encode('ed25519 seed'),seed);
  for(const n of[44,148,0])I=await hmac(I.slice(32),cat([0],I.slice(0,32),u32(n+0x80000000)));
- const der=cat(Uint8Array.from([48,46,2,1,0,48,5,6,3,43,101,112,4,34,4,32]),I.slice(0,32));
+return keypair(I.slice(0,32));
+}
+async function keypair(raw){
+ const der=cat(Uint8Array.from([48,46,2,1,0,48,5,6,3,43,101,112,4,34,4,32]),raw);
  const key=await S.importKey('pkcs8',der,{name:'Ed25519'},true,['sign']);
  const x=(await S.exportKey('jwk',key)).x.replace(/-/g,'+').replace(/_/g,'/');
  const pub=Uint8Array.from(atob(x),c=>c.charCodeAt(0));
@@ -136,6 +145,11 @@ async function submit(kp,ops){
  throw Error('বারবার tx_bad_seq হচ্ছে। একটু পরে চেষ্টা করুন।');
 }
 
+// বাছাই করা ধরনের সাথে ইনপুট মিলছে কিনা
+function typed(id,v){const isKey=/^S[A-Z2-7]{55}$/i.test(v.trim()),want=$(id).value==='key';
+ if(want&&!isKey)throw Error('Private key ভুল: S দিয়ে শুরু ৫৬ অক্ষর হতে হবে');
+ if(!want&&isKey)throw Error('এটি Private key, উপরে "Private key" বেছে নিন');return v}
+
 // ট্যাব ১: মাল্টি সেন্ডার
 // Circle-এর আসল USDC issuer (নকল USDC চেনার জন্য)
 const USDC={main:'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',test:'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5'};
@@ -143,7 +157,7 @@ const keyOf=b=>b.asset_type==='native'?'native':b.asset_code+':'+b.asset_issuer;
 const free=b=>toS(b.balance)-toS(b.selling_liabilities||'0');
 function resetTokens(){$('token').replaceChildren(new Option('XLM','native'))}
 async function loadTokens(){
- const kp=await derive($('src').value),a=await get('/accounts/'+kp.g);if(!a)throw Error('অ্যাকাউন্ট এই নেটওয়ার্কে নেই: '+kp.g);
+ const kp=await derive(typed('srcType',$('src').value)),a=await get('/accounts/'+kp.g);if(!a)throw Error('অ্যাকাউন্ট এই নেটওয়ার্কে নেই: '+kp.g);
  const opts=[new Option('XLM — ব্যবহারযোগ্য '+xlm(avail(a)),'native')];
  for(const b of a.balances){
   if(!b.asset_code||free(b)<=0n)continue;
@@ -156,7 +170,7 @@ async function loadTokens(){
 // Min থেকে Max-এর মধ্যে র‍্যান্ডম; সমান হলে সেই পরিমাণই
 function pick(min,max,step){const r=crypto.getRandomValues(new BigUint64Array(1))[0];return min+step*(r%((max-min)/step+1n))}
 async function multiSend(){
- const box='log1',kp=await derive($('src').value),sel=$('token').value;
+ const box='log1',kp=await derive(typed('srcType',$('src').value)),sel=$('token').value;
  const lo=$('min').value.trim(),hi=$('max').value.trim()||lo,min=toS(lo),max=toS(hi);
  if(min<=0n||max<min)throw Error('Min শূন্যের বেশি এবং Max অন্তত Min-এর সমান হতে হবে');
  const step=10n**BigInt(7-Math.max(2,...[lo,hi].map(s=>(s.split('.')[1]||'').length)));
@@ -246,12 +260,12 @@ async function cleanup(){
  const to=$('to').value.trim();pubRaw(to);
  if(!await get('/accounts/'+to))throw Error('গন্তব্য অ্যাকাউন্ট এই নেটওয়ার্কে নেই');
  const seeds=$('seeds').value.split('\n').map(s=>s.trim()).filter(Boolean);
- if(!seeds.length)throw Error('সিড দিন');
+ if(!seeds.length)throw Error('সিড বা Private key দিন');
  if(!confirm(`${$('net').value==='main'?'MAINNET':'TESTNET'}\n${seeds.length} টি ওয়ালেট মার্জ হয়ে যাবে:\n${to}\nএটি ফেরানো যায় না। চালাবেন?`))return;
  feeless.clear();$('feeList').textContent='';$('feeBox').hidden=true;$('copyAll').textContent='সব কপি করুন';
  for(let i=0;i<seeds.length;i++){
   let kp;
-  try{kp=await derive(seeds[i]);log('log2',`ওয়ালেট ${i+1}: ${kp.g}`);await cleanOne(kp,to)}
+  try{kp=await derive(typed('seedType',seeds[i]));log('log2',`ওয়ালেট ${i+1}: ${kp.g}`);await cleanOne(kp,to)}
   catch(e){if(kp&&e.code==='tx_insufficient_balance')addFeeless(kp.g);log('log2',`ওয়ালেট ${i+1} ব্যর্থ: ${e.message}`,'bad')}
  }
  log('log2','সব শেষ','ok');
@@ -265,6 +279,8 @@ async function guard(fn,box){
 $('send').onclick=()=>guard(multiSend,'log1');
 $('load').onclick=()=>guard(loadTokens,'log1');
 $('src').oninput=$('net').onchange=resetTokens;
+for(const[id,box,label,head,tail]of[['srcType','src','srcLabel','উৎস ওয়ালেটের ',''],['seedType','seeds','seedLabel','',' (প্রতি লাইনে একটি)']])$(id).onchange=()=>{
+ const n=$(id).value==='key'?'Private key':'সিড ফ্রেজ';$(label).textContent=head+n+tail;$(box).placeholder=n+' বসান';$(box).value='';if(box==='src')resetTokens()};
 $('clean').onclick=()=>guard(cleanup,'log2');
 $('copyAll').onclick=()=>copy([...feeless].join('\n'),$('copyAll'));
 for(const n of[1,2])$('t'+n).onclick=()=>{for(const m of[1,2]){$('p'+m).hidden=m!==n;$('t'+m).classList.toggle('on',m===n)}};
