@@ -28,7 +28,9 @@ label{display:block;margin-top:12px}.chk{display:flex;gap:8px;align-items:center
 <section id="p1">
 <label>উৎস ওয়ালেটের সিড ফ্রেজ<input id="src" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
 <label>প্রাপক ঠিকানা (প্রতি লাইনে একটি)<textarea id="dests" autocapitalize="characters" spellcheck="false"></textarea></label>
-<label>প্রতি ওয়ালেটে XLM<input id="amt" inputmode="decimal"></label>
+<button id="load" class="run">ব্যালেন্স দেখুন</button>
+<label>কোন টোকেন পাঠাবেন<select id="token" class="run"><option value="native">XLM</option></select></label>
+<div class="row"><label>সর্বনিম্ন (Min)<input id="min" inputmode="decimal"></label><label>সর্বোচ্চ (Max)<input id="max" inputmode="decimal"></label></div>
 <button id="send" class="run">পাঠান</button>
 <div id="log1" class="log"></div>
 </section>
@@ -135,28 +137,67 @@ async function submit(kp,ops){
 }
 
 // ট্যাব ১: মাল্টি সেন্ডার
+// Circle-এর আসল USDC issuer (নকল USDC চেনার জন্য)
+const USDC={main:'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',test:'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5'};
+const keyOf=b=>b.asset_type==='native'?'native':b.asset_code+':'+b.asset_issuer;
+const free=b=>toS(b.balance)-toS(b.selling_liabilities||'0');
+function resetTokens(){$('token').replaceChildren(new Option('XLM','native'))}
+async function loadTokens(){
+ const kp=await derive($('src').value),a=await get('/accounts/'+kp.g);if(!a)throw Error('অ্যাকাউন্ট এই নেটওয়ার্কে নেই: '+kp.g);
+ const opts=[new Option('XLM — ব্যবহারযোগ্য '+xlm(avail(a)),'native')];
+ for(const b of a.balances){
+  if(!b.asset_code||free(b)<=0n)continue;
+  const tag=b.asset_code!=='USDC'?'':b.asset_issuer===USDC[$('net').value]?' ✅ Circle':' ⚠️ অন্য issuer';
+  opts.push(new Option(`${b.asset_code}${tag} — ${xlm(free(b))} (${b.asset_issuer.slice(0,4)}…${b.asset_issuer.slice(-4)})`,keyOf(b)));
+ }
+ $('token').replaceChildren(...opts);
+ log('log1','উৎস: '+kp.g+' — এখন টোকেন বেছে নিন','ok');
+}
+// Min থেকে Max-এর মধ্যে র‍্যান্ডম; সমান হলে সেই পরিমাণই
+function pick(min,max,step){const r=crypto.getRandomValues(new BigUint64Array(1))[0];return min+step*(r%((max-min)/step+1n))}
 async function multiSend(){
- const box='log1',kp=await derive($('src').value),amount=toS($('amt').value.trim());
- if(amount<=0n)throw Error('পরিমাণ শূন্যের বেশি হতে হবে');
+ const box='log1',kp=await derive($('src').value),sel=$('token').value;
+ const lo=$('min').value.trim(),hi=$('max').value.trim()||lo,min=toS(lo),max=toS(hi);
+ if(min<=0n||max<min)throw Error('Min শূন্যের বেশি এবং Max অন্তত Min-এর সমান হতে হবে');
+ const step=10n**BigInt(7-Math.max(2,...[lo,hi].map(s=>(s.split('.')[1]||'').length)));
+ const a=await get('/accounts/'+kp.g);if(!a)throw Error('উৎস অ্যাকাউন্ট এই নেটওয়ার্কে নেই');
+ const bal=a.balances.find(b=>keyOf(b)===sel);if(!bal)throw Error('এই টোকেন ওয়ালেটে নেই, আবার ব্যালেন্স দেখুন');
+ const native=sel==='native',name=native?'XLM':bal.asset_code;
  log(box,'উৎস: '+kp.g);
  const lines=$('dests').value.split('\n').map(s=>s.trim()).filter(Boolean),plan=[],known={};
  for(const d of lines){
   try{
    pubRaw(d);if(d===kp.g)throw Error('উৎস নিজেই');
-   if(!(d in known))known[d]=!!(await get('/accounts/'+d));
-   if(!known[d]&&amount<10000000n)throw Error('নতুন অ্যাকাউন্ট খুলতে অন্তত ১ XLM লাগে');
-   plan.push({d,create:!known[d]});known[d]=true;
+   if(!(d in known))known[d]=await get('/accounts/'+d);
+   let amount=pick(min,max,step),create=false;
+   if(native){
+    if(!known[d]){
+     if(max<10000000n)throw Error('নতুন অ্যাকাউন্ট খুলতে অন্তত ১ XLM লাগে');
+     if(amount<10000000n)amount=pick(10000000n,max,step);
+     create=true;known[d]={balances:[]};
+    }
+   }else{
+    if(d===bal.asset_issuer)throw Error('এটি টোকেনের issuer, পাঠালে টোকেন নষ্ট হবে');
+    const l=known[d]?.balances.find(b=>keyOf(b)===sel);
+    if(!l)throw Error(known[d]?name+' trustline নেই':'অ্যাকাউন্ট নেই');
+    if(l.is_authorized===false)throw Error(name+' রাখার অনুমোদন নেই');
+    l.got=(l.got||0n)+amount;
+    if(toS(l.balance)+toS(l.buying_liabilities||'0')+l.got>toS(l.limit))throw Error('প্রাপকের trustline limit পার হবে');
+   }
+   plan.push({d,create,amount});
+   log(box,`${d} → ${xlm(amount)} ${name}${create?' (নতুন অ্যাকাউন্ট)':''}`);
   }catch(e){if(e.status!==undefined)throw e;log(box,'বাদ: '+d+' — '+e.message,'bad')}
  }
  if(!plan.length)throw Error('পাঠানোর মতো ঠিকানা নেই');
- const a=await get('/accounts/'+kp.g);if(!a)throw Error('উৎস অ্যাকাউন্ট এই নেটওয়ার্কে নেই');
- const need=(amount+100n)*BigInt(plan.length),have=avail(a);
- if(have<need)throw Error(`ব্যালেন্স কম। দরকার ${xlm(need)}, আছে ${xlm(have)} XLM`);
- if(!confirm(`${$('net').value==='main'?'MAINNET':'TESTNET'}\nউৎস: ${kp.g}\n${plan.length} টি ঠিকানায় ${xlm(amount)} XLM করে পাঠাবেন?`))return;
+ const total=plan.reduce((s,p)=>s+p.amount,0n),fees=100n*BigInt(plan.length);
+ if(native&&avail(a)<total+fees)throw Error(`ব্যালেন্স কম। দরকার ${xlm(total+fees)}, আছে ${xlm(avail(a))} XLM`);
+ if(!native&&free(bal)<total)throw Error(`${name} কম। দরকার ${xlm(total)}, আছে ${xlm(free(bal))}`);
+ if(!native&&avail(a)<fees)throw Error('ফি-এর জন্য XLM কম, দরকার '+xlm(fees));
+ if(!confirm(`${$('net').value==='main'?'MAINNET':'TESTNET'}\nউৎস: ${kp.g}\n${plan.length} টি ঠিকানায় মোট ${xlm(total)} ${name} পাঠাবেন?`))return;
  for(let i=0;i<plan.length;i+=100){
   const part=plan.slice(i,i+100),label=`ব্যাচ ${i/100+1} (${part.length} টি)`;
-  log(box,label+' পাঠানো হচ্ছে…\n'+part.map((p,n)=>`#${n+1} ${p.create?'create':'payment'} ${p.d}`).join(' | '));
-  txLink(box,label,await submit(kp,part.map(p=>p.create?createOp(p.d,amount):payOp(p.d,{asset_type:'native'},amount))));
+  log(box,label+' পাঠানো হচ্ছে…');
+  txLink(box,label,await submit(kp,part.map(p=>p.create?createOp(p.d,p.amount):payOp(p.d,bal,p.amount))));
  }
  log(box,'সব শেষ ✅','ok');
 }
@@ -222,6 +263,8 @@ async function guard(fn,box){
  els.forEach(e=>e.disabled=false);
 }
 $('send').onclick=()=>guard(multiSend,'log1');
+$('load').onclick=()=>guard(loadTokens,'log1');
+$('src').oninput=$('net').onchange=resetTokens;
 $('clean').onclick=()=>guard(cleanup,'log2');
 $('copyAll').onclick=()=>copy([...feeless].join('\n'),$('copyAll'));
 for(const n of[1,2])$('t'+n).onclick=()=>{for(const m of[1,2]){$('p'+m).hidden=m!==n;$('t'+m).classList.toggle('on',m===n)}};
