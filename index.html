@@ -40,7 +40,9 @@ label{display:block;margin-top:12px}.chk{display:flex;gap:8px;align-items:center
 <label>গন্তব্য ঠিকানা (এখানে সব জমা হবে)<input id="to" autocomplete="off" spellcheck="false"></label>
 <label>কী দিয়ে খুলবেন<select id="seedType" class="run"><option value="seed">সিড ফ্রেজ</option><option value="key">Private key (S...)</option></select></label>
 <label><span id="seedLabel">সিড ফ্রেজ (প্রতি লাইনে একটি)</span><textarea id="seeds" placeholder="সিড ফ্রেজ বসান" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea></label>
-<label class="chk"><input type="checkbox" id="burn">টোকেন আগে issuer-কে ফেরত দাও (টোকেনের মূল্য হারাবে)</label>
+<p>টোকেন থাকলে আগে গন্তব্যে যাবে, তাই গন্তব্যে ওই টোকেনের trustline থাকা দরকার।</p>
+<label class="chk"><input type="checkbox" id="swap" checked>পাঠানো না গেলে XLM-এ রূপান্তর করো</label>
+<label class="chk"><input type="checkbox" id="burn">তাও না হলে issuer-কে ফেরত দাও (মূল্য হারাবে)</label>
 <button id="clean" class="run">সম্পন্ন করুন</button>
 <div id="log2" class="log"></div>
 <div id="feeBox" hidden><b>⚠️ ফি-এর জন্য যথেষ্ট XLM নেই</b><div id="feeList"></div><button id="copyAll">সব কপি করুন</button></div>
@@ -94,7 +96,7 @@ const op=(type,...body)=>cat(u32(0),u32(type),...body);
 const createOp=(d,a)=>op(0,acc(d),i64(a)), payOp=(d,as,a)=>op(1,acc(d),asset(as),i64(a));
 const offerOp=o=>op(3,asset(o.selling),asset(o.buying),i64(0),u32(o.price_r.n),u32(o.price_r.d),i64(o.id));
 const signerOp=k=>{const d=strDecode(k),t={48:0,152:1,184:2,120:3}[d.ver];return op(5,...Array(8).fill(u32(0)),u32(1),u32(t),d.data,u32(0))};
-const trustOp=a=>op(6,asset(a),i64(0)), mergeOp=d=>op(8,acc(d));
+const trustOp=(a,limit=0)=>op(6,asset(a),i64(limit)), mergeOp=d=>op(8,acc(d));
 const dataOp=n=>{const b=enc.encode(n);return op(10,u32(b.length),pad(b),u32(0))};
 const swapOp=(a,amt,me,min,path)=>op(13,asset(a),i64(amt),acc(me),u32(0),i64(min),u32(path.length),...path.map(asset));
 
@@ -247,8 +249,17 @@ async function cleanOne(kp,to){
    const min=toS(best.destination_amount)*95n/100n||1n; // ৫% slippage
    await run(name+' → XLM',[swapOp(b,amt,me,min,best.path),trustOp(b)]);
   };
+  const move=async()=>{
+   if(b.asset_issuer!==to){
+    const l=(await get('/accounts/'+to)).balances.find(x=>keyOf(x)===keyOf(b));
+    if(!l)throw Error('গন্তব্যে '+name+' trustline নেই');
+    if(l.is_authorized===false)throw Error('গন্তব্যের trustline অনুমোদিত নয়');
+    if(toS(l.limit)-toS(l.balance)-toS(l.buying_liabilities||'0')<amt)throw Error('গন্তব্যের trustline limit কম');
+   }
+   await run(`${b.balance} ${name} গন্তব্যে পাঠানো`,[payOp(to,b,amt),trustOp(b)]);
+  };
   let done=false;
-  for(const f of $('burn').checked?[ret,swap]:[swap,ret]){try{await f();done=true;break}catch(e){log(box,name+': '+e.message,'bad');if(e.message.includes('অনিশ্চিত'))throw e}}
+  for(const f of[move,$('swap').checked&&swap,$('burn').checked&&ret].filter(Boolean)){try{await f();done=true;break}catch(e){log(box,name+': '+e.message,'bad');if(e.message.includes('অনিশ্চিত'))throw e}}
   if(!done)log(box,'আটকে আছে: '+name,'bad');
  }
  a=await load();
